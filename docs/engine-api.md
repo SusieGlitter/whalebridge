@@ -12,7 +12,7 @@
 | 路由 | 方法 | 说明 |
 |---|---|---|
 | `/health` | GET | `{ok, service, pid, online, win, events, groups, login, self:{user_id,nickname}}` |
-| `/login-status` | GET | 当前登录态与最新二维码：`{state,online,has_qr,expired,age,expire_seconds,version,qr_base64,qr_url}` |
+| `/login-status` | GET | 当前登录态、最新二维码及安全质量/下线诊断：`{state,online,has_qr,expired,age,expire_seconds,version,qr_base64,qr_url,security}` |
 | `/login-qr` | GET | 与 `/login-status` 相同（兼容只关心二维码的控制台） |
 | `/ws-status` | GET | `{ok, clients, gen}` — `gen` 是引擎代际号，每次热重载 +1 |
 | `/events` | GET | 最近收到的原始事件（内存环形缓冲） |

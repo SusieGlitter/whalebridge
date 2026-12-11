@@ -75,6 +75,9 @@ function log(s){ try{ fs.appendFileSync(LOG, new Date().toISOString().slice(11,2
 const LOGIN_STATE = global.__wbLoginState || (global.__wbLoginState = {
   qrBase64: '', qrUrl: '', qrAt: 0, expireSeconds: 120, status: 'unknown', updatedAt: 0
 });
+const SECURITY_STATE = global.__wbSecurityState || (global.__wbSecurityState = {
+  userSecQuality: null, kicked: null, updatedAt: 0
+});
 function recordLoginEvent(cmd, payload){
   var now = Date.now();
   if (cmd.indexOf('onQRCodeGetPicture') >= 0) {
@@ -102,6 +105,22 @@ function recordLoginEvent(cmd, payload){
   if (cmd.indexOf('onKickedOffLine') >= 0 || cmd.indexOf('onLoginDisconnected') >= 0) {
     LOGIN_STATE.status = 'disconnected';
     LOGIN_STATE.updatedAt = now;
+    var kicked = (payload && (payload.kickedInfo || payload)) || {};
+    SECURITY_STATE.kicked = {
+      same_device: kicked.sameDevice === true,
+      kicked_type: Number(kicked.kickedType || 0),
+      security_kicked_type: Number(kicked.securityKickedType || 0),
+      tips_title: String(kicked.tipsTitle || ''),
+      tips_desc: String(kicked.tipsDesc || ''),
+      at: now
+    };
+    SECURITY_STATE.updatedAt = now;
+  }
+  if (cmd.indexOf('onUserSecQualityChanged') >= 0) {
+    var quality = payload && (payload.userSecQuality !== undefined ? payload.userSecQuality : payload);
+    try { SECURITY_STATE.userSecQuality = JSON.parse(JSON.stringify(quality)); }
+    catch(e) { SECURITY_STATE.userSecQuality = String(quality); }
+    SECURITY_STATE.updatedAt = now;
   }
 }
 function loginPayload(){
@@ -121,7 +140,8 @@ function loginPayload(){
     expire_seconds: LOGIN_STATE.expireSeconds, version: version,
     qr_base64: active ? LOGIN_STATE.qrBase64 : '',
     qr_url: active ? LOGIN_STATE.qrUrl : '',
-    status: LOGIN_STATE.status, updated_at: LOGIN_STATE.updatedAt
+    status: LOGIN_STATE.status, updated_at: LOGIN_STATE.updatedAt,
+    security: JSON.parse(JSON.stringify(SECURITY_STATE))
   };
 }
 // groupOwnerId is sometimes {uin,uid}; never stringify an object into "[object Object]"
