@@ -40,6 +40,10 @@ HTTP 上走 `POST /<action>`，WebSocket 上直接发 `{"action":"...","params":
 | `get_group_msg_history` | `{group_id, count}` |
 | `get_friend_msg_history` | `{user_id, count}` |
 | `get_forward_msg` | `{id, group_id?\|user_id?}` — 合并转发的内容 |
+| `set_msg_emoji_like` | `{message_id, emoji_id, set}` — 贴/取消消息表态 |
+| `get_msg_emoji_likes` | `{message_id, emoji_id?, count?}` |
+| `group_poke` | `{group_id, user_id}` — 戳一戳 |
+| `delete_msg` | `{message_id}` — 撤回 |
 | `can_send_image` / `can_send_record` | — |
 | `get_cookies` | — |
 
@@ -71,12 +75,14 @@ QQ 内核内部用 uid（`u_xxxx`）寻址私聊，而调用方手里只有 QQ �
 
 // 3. 消息段数组（OneBot v11 标准）
 [{ "type": "text",  "data": { "text": "hi" } },
+ { "type": "reply", "data": { "id": "7707932169488330589" } },
  { "type": "at",    "data": { "qq": "10001" } },
  { "type": "face",  "data": { "id": "344" } },
  { "type": "image", "data": { "file": "C:\\path\\a.png" } }]
 ```
 
-支持的段类型：`text` / `at` / `face` / `image`。字符串里的 CQ 实体
+支持的段类型：`text` / `reply` / `at` / `face` / `image`。`reply` 会构造 QQ 原生的
+`elementType: 7 / replyElement`，不是普通文字前缀。字符串里的 CQ 实体
 （`&#44;` `&#91;` `&#93;` `&amp;`）会被反转义。
 
 请求体既可以是 `application/json`，也可以是
@@ -164,6 +170,13 @@ WS 客户端会收到两类：
  "message_id":"7707932169488330589","message_seq":5925,
  "message":[{"type":"text","data":{"text":"hi"}}],"raw_message":"hi",
  "sender":{"user_id":456,"nickname":"...","card":"..."}}
+
+// 3. 戳一戳 / 表情回应（LinuxQQ gray-tip 与消息更新事件解析）
+{"post_type":"notice","notice_type":"notify","sub_type":"poke",
+ "group_id":123,"user_id":456,"target_id":789}
+{"post_type":"notice","notice_type":"group_msg_emoji_like","sub_type":"add",
+ "group_id":123,"user_id":456,"message_id":"770...","emoji_id":"476",
+ "likes":[{"emoji_id":"476","count":1}]}
 ```
 
 `message_id` 一律是**字符串**：QQ 的 `msgId` 是 19 位数字，用 `Number()` 会丢精度并撞 id。

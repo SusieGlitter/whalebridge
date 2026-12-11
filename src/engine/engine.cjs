@@ -41,6 +41,9 @@ function autoDataDir(){
   try { if (CFG.qq_cwd) roots.push(path.join(CFG.qq_cwd, 'Tencent Files')); } catch(e) {}
   try { if (CFG.qq_exe) roots.push(path.join(path.dirname(CFG.qq_exe), 'Tencent Files')); } catch(e) {}
   try { roots.push(path.join(process.env.USERPROFILE || '', 'Documents', 'Tencent Files')); } catch(e) {}
+  // LinuxQQ keeps account media below $XDG_CONFIG_HOME/QQ (normally ~/.config/QQ).
+  // This is the only data-root difference from the upstream Windows launcher.
+  try { roots.push(path.join(process.env.XDG_CONFIG_HOME || path.join(process.env.HOME || '', '.config'), 'QQ')); } catch(e) {}
   if (uin) {
     for (var i = 0; i < roots.length; i++) {
       var c = path.join(roots[i], uin);
@@ -78,6 +81,48 @@ const pending = new Map();
 const events = [];
 let seq = 0;
 let groups = [];
+const nodeCrypto = require('crypto');
+let activeAioKey = '';
+let aioSerial = Promise.resolve();
+
+// Some LinuxQQ side-effect methods (reactions, nudges, recalls) answer the
+// renderer ntApi bridge with promiseStatue=fail even though read/send work.
+// The same authenticated wrapper Session used by LinuxQQ itself exposes the
+// real kernel services directly, so use that path for those operations.
+function wrapperPath(){
+  var roots = [];
+  try { if (CFG.qq_cwd) roots.push(String(CFG.qq_cwd)); } catch(e) {}
+  try { if (CFG.qq_exe) roots.push(path.dirname(String(CFG.qq_exe))); } catch(e) {}
+  for (var i = 0; i < roots.length; i++) {
+    var p = path.join(roots[i], 'resources', 'app', 'wrapper.node');
+    try { if (fs.existsSync(p)) return p; } catch(e) {}
+  }
+  return '';
+}
+
+function nativeSession(){
+  if (global.__wbNativeSession) return global.__wbNativeSession;
+  var wp = wrapperPath();
+  if (!wp) throw new Error('wrapper.node not found');
+  var wrapper = require(wp);
+  var holder = wrapper && wrapper.NodeIQQNTWrapperSession;
+  var session = holder && holder.getNTWrapperSession && holder.getNTWrapperSession('nt_1');
+  if (!session || typeof session.getMsgService !== 'function') {
+    throw new Error('active NT wrapper session unavailable');
+  }
+  global.__wbNativeSession = session;
+  return session;
+}
+
+function nativeMsgService(){
+  var svc = nativeSession().getMsgService();
+  if (!svc) throw new Error('NT message service unavailable');
+  return svc;
+}
+
+function rpcOk(result){
+  return !!(result && Number(result.result) === 0);
+}
 
 function chatWin(){
   var wins = BrowserWindow.getAllWindows();
@@ -113,14 +158,48 @@ function normMsg(m){
     rememberUin(m.senderUin, m.senderUid);
     rememberUin(m.peerUin, m.peerUid);
   } catch(e) {}
-  return {
+  var out = {
     msgId: String(m.msgId || ''), msgSeq: String(m.msgSeq || ''),
     chatType: m.chatType, msgType: m.msgType, subMsgType: m.subMsgType, sendType: m.sendType,
     senderUin: String(m.senderUin || ''), peerUin: String(m.peerUin || ''),
     senderUid: m.senderUid || '', peerUid: m.peerUid || '',
     peerName: m.peerName || '', sendMemberName: m.sendMemberName || m.sendRemarkName || m.sendNickName || '',
-    msgTime: Number(m.msgTime || 0), text: textOf(m)
+    msgTime: Number(m.msgTime || 0), text: textOf(m), raw: m
   };
+  rememberMessage(out, m);
+  return out;
+}
+
+// Reactions/recalls address the kernel by (peer, msgSeq), while OneBot callers
+// only have message_id. Keep the small in-memory mapping learned from pushes.
+function rememberMessage(one, rawMsg){
+  try {
+    var id = String((one && one.msgId) || (rawMsg && rawMsg.msgId) || '');
+    if (!id) return;
+    var peerUid = String((rawMsg && rawMsg.peerUid) || (one && one.peerUid)
+      || (one && one.peerUin) || (rawMsg && rawMsg.peerUin) || '');
+    if (!peerUid) return;
+    var store = global.__wbMsgIndex || (global.__wbMsgIndex = {});
+    if (Object.keys(store).length > 5000) global.__wbMsgIndex = store = {};
+    store[id] = {
+      msgId: id,
+      msgSeq: String((one && one.msgSeq) || (rawMsg && rawMsg.msgSeq) || '0'),
+      chatType: Number((one && one.chatType) || (rawMsg && rawMsg.chatType) || 0),
+      peerUin: String((one && one.peerUin) || (rawMsg && rawMsg.peerUin) || ''),
+      peerUid: peerUid,
+      senderUin: String((one && one.senderUin) || (rawMsg && rawMsg.senderUin) || ''),
+      senderUid: String((one && one.senderUid) || (rawMsg && rawMsg.senderUid) || ''),
+      clientSeq: String((rawMsg && rawMsg.clientSeq) || '0'),
+      msgTime: String((one && one.msgTime) || (rawMsg && rawMsg.msgTime) || ''),
+      peer: { chatType: Number((one && one.chatType) || (rawMsg && rawMsg.chatType) || 0),
+        peerUid: peerUid, guildId: '' }
+    };
+  } catch(e) { log('MSG-INDEX-ERR ' + e.message); }
+}
+
+function messageEntry(id){
+  var store = global.__wbMsgIndex || {};
+  return store[String(id || '')] || null;
 }
 
 function onMain(env, data){
@@ -216,6 +295,12 @@ function onMain(env, data){
     // one QQ message can surface in several onRecvActiveMsg events -> keep only first sighting
     var seen = global.__wbSeenMsg || (global.__wbSeenMsg = {});
     if (Object.keys(seen).length > 3000) global.__wbSeenMsg = seen = {};
+    // QQ pushes changed message records when somebody adds/removes a
+    // reaction. Keep the old reader list and emit a OneBot notice for the
+    // actor(s), which is what the bot's poke/emoji plugin consumes.
+    if (/MsgInfoListUpdate/i.test(cmd)) {
+      payload.msgList.forEach(function(m){ try { observeReactionUpdate(m); } catch(e) { log('REACTION-OBSERVE-ERR ' + (e && e.message)); } });
+    }
     var fresh = [];
     payload.msgList.map(normMsg).forEach(function(m){
       var id = String(m.msgId || '');
@@ -304,6 +389,9 @@ function toOneBot(m){
   var isGroup = Number(m.chatType) === 2;
   var gid = Number(m.peerUin || m.peerUid || 0) || 0;
   var uid = Number(m.senderUin || 0) || 0;
+  rememberMessage({ msgId: String(m.msgId || ''), msgSeq: String(m.msgSeq || '0'),
+    chatType: Number(m.chatType || 0), peerUin: String(m.peerUin || ''),
+    peerUid: String(m.peerUid || '') }, m);
   return {
     post_type: 'message', message_type: isGroup ? 'group' : 'private', sub_type: 'normal',
     time: Math.floor(Number(m.msgTime || 0)) || Math.floor(Date.now()/1000),
@@ -315,6 +403,135 @@ function toOneBot(m){
     sender: { user_id: uid, nickname: m.sendMemberName || m.sendNickName || m.peerName || '', card: m.sendMemberName || '' }
   };
 }
+
+function rawGrayElements(m){
+  var els = (m && (m.elements || m.msgElements)) || [];
+  return els.map(function(e){ return e && e.grayTipElement; }).filter(Boolean);
+}
+
+function pokeNoticeFromRaw(m){
+  var grays = rawGrayElements(m);
+  for (var i = 0; i < grays.length; i++) {
+    var j = grays[i].jsonGrayTipElement;
+    if (!j) continue;
+    var obj = null;
+    try { obj = JSON.parse(String(j.jsonStr || '')); } catch(e) {}
+    var busiId = String((obj && obj.busiId) || j.busiId || '');
+    if (busiId !== '1061') continue;
+    var qids = [];
+    if (obj && Array.isArray(obj.items)) {
+      obj.items.forEach(function(it){ if (it && it.type === 'qq' && it.uid) qids.push(String(it.uid)); });
+    }
+    if (!qids.length && j.xmlToJsonParam && j.xmlToJsonParam.content) {
+      var re = /<qq\b[^>]*\buin="([^"]+)"/g, mm;
+      while ((mm = re.exec(String(j.xmlToJsonParam.content)))) qids.push(mm[1]);
+    }
+    if (!qids.length) continue;
+    var senderUin = uinOfUid(qids[0]) || Number(m.senderUin || 0);
+    var targetUin = uinOfUid(qids[qids.length - 1]) || 0;
+    var groupId = Number(m.peerUin || m.peerUid || 0) || 0;
+    if (!groupId || !senderUin) continue;
+    return {
+      post_type: 'notice', notice_type: 'notify', sub_type: 'poke',
+      time: Math.floor(Number(m.msgTime || 0)) || Math.floor(Date.now() / 1000),
+      self_id: SELF_UIN, group_id: groupId, user_id: senderUin, target_id: targetUin,
+      message_id: String(m.msgId || ''), raw_info: { busi_id: busiId, qids: qids }
+    };
+  }
+  return null;
+}
+
+function isGrayOnlyMessage(m){
+  var els = (m && (m.elements || m.msgElements)) || [];
+  return els.length > 0 && els.every(function(e){ return !!(e && e.grayTipElement); });
+}
+
+function pushNotice(ev){
+  if (!ev) return;
+  var u = webhookUrl();
+  try { if (u) postJson(u, ev); } catch(e) { log('HOOK-EX ' + (e && e.message)); }
+  try { if (global.__wbWsClients && global.__wbWsClients.size) wsBroadcast(ev); } catch(e) { log('WS-NOTICE-ERR ' + (e && e.message)); }
+}
+
+function reactionState(){
+  return global.__wbReactionState || (global.__wbReactionState = {});
+}
+
+function reactionListOf(m){
+  return ((m && m.emojiLikesList) || []).map(function(x){
+    return { emoji_id: String(x.emojiId || ''), emoji_type: String(x.emojiType || '1'),
+      count: Number(x.likesCnt || 0) };
+  }).filter(function(x){ return x.emoji_id; });
+}
+
+async function reactionUsers(peer, seq, emojiId, emojiType){
+  var out = [];
+  try {
+    var r = await nativeMsgService().getMsgEmojiLikesList(
+      peer, String(seq || '0'), String(emojiId), String(emojiType || '1'), '', false, 100);
+    (r && r.emojiLikesList || []).forEach(function(x){
+      var uin = Number(x.tinyId || x.uin || 0) || uinOfUid(x.uid);
+      if (uin) out.push({ user_id: uin, nickname: String(x.nickName || '') });
+    });
+  } catch(e) { log('REACTION-USERS-ERR ' + (e && e.message)); }
+  return out;
+}
+
+async function observeReactionUpdate(m){
+  var msgId = String(m && m.msgId || '');
+  if (!msgId) return;
+  var peerUid = String(m.peerUin || m.peerUid || '');
+  var chatType = Number(m.chatType || 0);
+  if (!peerUid || chatType !== 2) return;
+  var seq = String(m.msgSeq || '0');
+  var peer = { chatType: chatType, peerUid: String(m.peerUid || peerUid), guildId: '' };
+  var likes = reactionListOf(m);
+  var sig = JSON.stringify(likes);
+  var store = reactionState();
+  var old = store[msgId] || { sig: '[]', users: {} };
+  store[msgId] = old;
+  if (old.sig === sig) return;
+  old.sig = sig;
+  var byEmoji = {};
+  likes.forEach(function(x){ byEmoji[x.emoji_id] = x; });
+  Object.keys(old.users || {}).forEach(function(emojiId){
+    if (!byEmoji[emojiId]) byEmoji[emojiId] = { emoji_id: emojiId, emoji_type: '1', count: 0 };
+  });
+  var changed = Object.keys(byEmoji).map(function(k){ return byEmoji[k]; });
+  for (var i = 0; i < changed.length; i++) {
+    (function(item){
+      var emojiId = item.emoji_id;
+      reactionUsers(peer, seq, emojiId, item.emoji_type).then(function(users){
+        var now = users.map(function(x){ return x.user_id; });
+        var before = old.users[emojiId] || [];
+        var beforeSet = {}, nowSet = {};
+        before.forEach(function(u){ beforeSet[String(u)] = 1; });
+        now.forEach(function(u){ nowSet[String(u)] = 1; });
+        var groupId = Number(m.peerUin || m.peerUid || 0) || 0;
+        now.forEach(function(user){
+          if (!beforeSet[String(user)] && user !== SELF_UIN) {
+            log('REACTION-NOTICE add msg=' + msgId + ' emoji=' + emojiId + ' user=' + user);
+            pushNotice({ post_type: 'notice', notice_type: 'group_msg_emoji_like', sub_type: 'add',
+              time: Math.floor(Date.now()/1000), self_id: SELF_UIN, group_id: groupId,
+              user_id: user, message_id: msgId, emoji_id: emojiId,
+              likes: [{ emoji_id: emojiId, count: item.count }] });
+          }
+        });
+        before.forEach(function(user){
+          if (!nowSet[String(user)] && user !== SELF_UIN) {
+            log('REACTION-NOTICE remove msg=' + msgId + ' emoji=' + emojiId + ' user=' + user);
+            pushNotice({ post_type: 'notice', notice_type: 'group_msg_emoji_like', sub_type: 'remove',
+              time: Math.floor(Date.now()/1000), self_id: SELF_UIN, group_id: groupId,
+              user_id: user, message_id: msgId, emoji_id: emojiId,
+              likes: [{ emoji_id: emojiId, count: item.count }] });
+          }
+        });
+        old.users[emojiId] = now;
+      }).catch(function(e){ log('REACTION-DIFF-ERR ' + (e && e.message)); });
+    })(changed[i]);
+  }
+}
+
 function postJson(u, obj){
   try {
     var b = Buffer.from(JSON.stringify(obj), 'utf8');
@@ -328,7 +545,13 @@ function postJson(u, obj){
     r.write(b); r.end();
   } catch(e) { log('HOOK-EX ' + e.message); }
 }
-function pushMsgs(msgs){ var u = webhookUrl(); msgs.forEach(function(m){ var ev = toOneBot(m);
+function pushMsgs(msgs){ var u = webhookUrl(); msgs.forEach(function(m){
+  var source = (m && m.raw) || m;
+  var pn = pokeNoticeFromRaw(source);
+  if (pn) { log('POKE-NOTICE group=' + pn.group_id + ' user=' + pn.user_id + ' target=' + pn.target_id); pushNotice(pn); return; }
+  if (isGrayOnlyMessage(source)) return;
+  try { observeReactionUpdate(source); } catch(e) { log('REACTION-OBSERVE-ERR ' + (e && e.message)); }
+  var ev = toOneBot(m);
   try { if (u) postJson(u, ev); } catch(e) { log('HOOK-EX ' + (e && e.message)); }
   try { if (global.__wbWsClients && global.__wbWsClients.size) wsBroadcast(ev); } catch(e) { log('WS-PUSH-ERR ' + (e && e.message)); }
 }); }
@@ -445,28 +668,100 @@ function rpc(cmd, payload, evt, timeoutMs){
   patch(w.webContents);
   var cid = w.webContents.id;
   seq++;
-  var id = 'wb' + seq + '-' + Date.now();
-  return new Promise(function(res){
-    var timer = setTimeout(function(){ pending.delete(id); res({ ok: false, timeout: true }); }, timeoutMs || 8000);
-    pending.set(id, function(data){ clearTimeout(timer); res({ ok: true, data: data }); });
-    var env = { type: 'request', eventName: evt || 'ntApi', callbackId: id, peerId: cid };
-    var body = { cmdName: cmd, cmdType: 'invoke', payload: payload };
-    var code = 'ipcImpl.send(' + JSON.stringify('RM_IPCFROM_RENDERER' + cid) + ',' + JSON.stringify(env) + ',' + JSON.stringify(body) + ')';
-    w.webContents.executeJavaScript(code, true).catch(function(e){
-      clearTimeout(timer); pending.delete(id); res({ ok: false, error: String(e && e.message) });
+  // LinuxQQ 3.2.30 drops ntApi requests whose callback id is not an RFC 4122
+  // UUID. This is a client-side anti-cheat / IPC invariant on Linux; the
+  // upstream Windows implementation could use arbitrary strings.
+  var id = typeof nodeCrypto.randomUUID === 'function'
+    ? nodeCrypto.randomUUID()
+    : (String(seq) + '-' + Date.now());
+  var env = { type: 'request', eventName: evt || 'ntApi', callbackId: id, peerId: cid };
+  var body = { cmdName: cmd, cmdType: 'invoke', payload: payload };
+  var timeout = Number(timeoutMs || 8000);
+  var code = `(function(){
+    return new Promise(function(resolve){
+      var ipc = window.ipcImpl || window.ipcRenderer;
+      if (!ipc || typeof ipc.send !== 'function' || typeof ipc.on !== 'function') {
+        resolve({ ok: false, error: 'renderer ipc unavailable' }); return;
+      }
+      var channel = ${JSON.stringify('RM_IPCFROM_MAIN' + cid)};
+      var sendChannel = ${JSON.stringify('RM_IPCFROM_RENDERER' + cid)};
+      var handlers = window.__wbRpcPending || (window.__wbRpcPending = {});
+      var bound = window.__wbRpcBound || (window.__wbRpcBound = {});
+      if (!bound[channel]) {
+        ipc.on(channel, function(_ev, header, data){
+          var fn = header && handlers[header.callbackId];
+          if (!fn) return;
+          delete handlers[header.callbackId];
+          fn(header, data);
+        });
+        bound[channel] = 1;
+      }
+      var timer = setTimeout(function(){
+        delete handlers[${JSON.stringify(id)}];
+        resolve({ ok: false, timeout: true });
+      }, ${timeout});
+      handlers[${JSON.stringify(id)}] = function(header, data){
+        clearTimeout(timer);
+        var status = String((header && header.promiseStatue) || '');
+        if (status && status !== 'full' && status !== 'fulfilled') {
+          resolve({ ok: false, error: 'NTQQ IPC error: ' + status, data: data });
+        } else {
+          resolve({ ok: true, data: data });
+        }
+      };
+      var requestBody = ${JSON.stringify(body)};
+      function reviveMaps(v) {
+        if (v === '__WB_EMPTY_MAP__') return new Map();
+        if (Array.isArray(v)) return v.map(reviveMaps);
+        if (v && typeof v === 'object') {
+          Object.keys(v).forEach(function(k){ v[k] = reviveMaps(v[k]); });
+        }
+        return v;
+      }
+      requestBody = reviveMaps(requestBody);
+      ipc.send(sendChannel, ${JSON.stringify(env)}, requestBody);
     });
+  })()`;
+  return w.webContents.executeJavaScript(code, true).then(function(result){
+    if (result && result.ok) return { ok: true, data: result.data };
+    return result || { ok: false, error: 'empty renderer result' };
+  }, function(e){
+    return { ok: false, error: String(e && e.message || e) };
   });
 }
 
 function sendOney(chatType, peerUid, text, guildId){
-  var p = [{
-    peer: { chatType: Number(chatType), peerUid: String(peerUid), guildId: guildId || '' },
-    msgElements: [{ elementType: 1, elementId: '', textElement: {
-      content: String(text), atType: 0, atUid: '', atTinyId: '', atNtUid: ''
-    } }],
-    msgAttributeInfos: {}
-  }];
-  return rpc('nodeIKernelMsgService/sendMsg', p);
+  var peer = { chatType: Number(chatType), peerUid: String(peerUid), guildId: guildId || '' };
+  var elems = [{ elementType: 1, elementId: '', textElement: {
+    content: String(text), atType: 0, atUid: '', atTinyId: '', atNtUid: ''
+  } }];
+  var body = { msgId: '0', peer: peer, msgElements: elems,
+    msgAttributeInfos: '__WB_EMPTY_MAP__' };
+  return ensureAio(chatType, peerUid, guildId).then(function(){
+    return rpc('nodeIKernelMsgService/sendMsg', [body, null]);
+  });
+}
+
+// LinuxQQ only accepts sendMsg for the AIO currently open in the renderer.
+// Rosmontis discovered that focus + enterOrExitAio is required even when the
+// peer is present in the recent-contact list. enterOrExitAio often switches the
+// UI without returning a callback, so a timeout is expected and non-fatal.
+function ensureAio(chatType, peerUid, guildId){
+  var key = String(Number(chatType) || 0) + ':' + String(peerUid || '') + ':' + String(guildId || '');
+  if (activeAioKey === key) return Promise.resolve();
+  aioSerial = aioSerial.catch(function(){}).then(async function(){
+    if (activeAioKey === key) return;
+    var peer = { chatType: Number(chatType), peerUid: String(peerUid), guildId: String(guildId || '') };
+    var focus = await rpc('nodeIKernelMsgService/setFocusOnBase',
+      [{ peer: peer, chatType: peer.chatType, peerUid: peer.peerUid, guildId: peer.guildId }, null],
+      'ntApi', 8000);
+    if (!focus.ok) log('AIO focus failed ' + key + ' ' + JSON.stringify(focus).slice(0, 300));
+    var entered = await rpc('nodeIKernelMsgService/enterOrExitAio',
+      [{ info_list: [{ peer: peer, option: 1 }] }, null], 'ntApi', 5000);
+    if (!entered.ok && !entered.timeout) log('AIO enter failed ' + key + ' ' + JSON.stringify(entered).slice(0, 300));
+    activeAioKey = key;
+  });
+  return aioSerial;
 }
 
 // ---- image support -------------------------------------------------------
@@ -477,24 +772,89 @@ function textElem(text){
 
 // QQ only uploads a picture that already sits in its own cache under <md5>.<ext>,
 // so we hash the file, drop a copy into nt_data\Pic\<ym>\Ori and point at it.
+function sniffImageExt(buf){
+  if (buf && buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e) return '.png';
+  if (buf && buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg';
+  if (buf && buf.length >= 6 && buf.slice(0, 3).toString() === 'GIF') return '.gif';
+  if (buf && buf.length >= 12 && buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP') return '.webp';
+  return '.png';
+}
+
+function imageDims(buf, ext){
+  try {
+    if (ext === '.png' && buf.length >= 24) {
+      return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+    }
+    if (ext === '.jpg' && buf.length >= 4) {
+      var i = 2;
+      while (i + 9 < buf.length) {
+        if (buf[i] !== 0xff) { i++; continue; }
+        var marker = buf[i + 1];
+        if (marker >= 0xc0 && marker <= 0xc3) {
+          return { width: buf.readUInt16BE(i + 7), height: buf.readUInt16BE(i + 5) };
+        }
+        if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) { i += 2; continue; }
+        var len = buf.readUInt16BE(i + 2);
+        i += 2 + len;
+      }
+    }
+  } catch(e) {}
+  return { width: 0, height: 0 };
+}
+
+function linuxPicRoot(){
+  var direct = path.join(DATA_DIR, 'nt_data', 'Pic');
+  try { if (fs.existsSync(direct)) return path.join(DATA_DIR, 'nt_data', 'Pic'); } catch(e) {}
+  try {
+    var names = fs.readdirSync(DATA_DIR).filter(function(n){ return /^nt_qq_[0-9a-f]+$/i.test(n); });
+    var best = '', bestT = 0;
+    names.forEach(function(n){
+      var root = path.join(DATA_DIR, n, 'nt_data', 'Pic');
+      try {
+        if (!fs.existsSync(root)) return;
+        var t = fs.statSync(root).mtimeMs;
+        if (t > bestT) { bestT = t; best = root; }
+      } catch(e) {}
+    });
+    if (best) return best;
+  } catch(e) {}
+  return direct;
+}
+
 function imgElem(file){
   var fs2 = require('fs'), path2 = require('path'), crypto2 = require('crypto');
-  var buf = fs2.readFileSync(file);
+  var source = String(file || '');
+  var buf;
+  if (/^base64:\/\//i.test(source)) {
+    buf = Buffer.from(source.replace(/^base64:\/\//i, ''), 'base64');
+  } else if (/^data:image\/[^;]+;base64,/i.test(source)) {
+    buf = Buffer.from(source.replace(/^data:image\/[^;]+;base64,/i, ''), 'base64');
+  } else {
+    var local = source;
+    if (/^file:\/\//i.test(local)) {
+      try { local = decodeURIComponent(new URL(local).pathname); } catch(e) {}
+    }
+    buf = fs2.readFileSync(local);
+  }
   var md5 = crypto2.createHash('md5').update(buf).digest('hex');
   var md5u = md5.toUpperCase();
-  var ext = (path2.extname(file) || '.png').toLowerCase();
+  var ext = path2.extname(/^base64:\/\//i.test(source) || /^data:/i.test(source) ? '' : source).toLowerCase();
+  if (!ext) ext = sniffImageExt(buf);
   if (ext === '.jpeg') ext = '.jpg';
-  var name = md5u + ext;
+  // LinuxQQ's renderer normalizes outgoing cache files to lowercase MD5 names.
+  // The Windows build used uppercase; using that here causes silent rejection.
+  var name = md5 + ext;
+  var dims = imageDims(buf, ext);
   var d = new Date();
   var ym = d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2);
-  var ori = path2.join(DATA_DIR, 'nt_qq', 'nt_data', 'Pic', ym, 'Ori');
+  var ori = path2.join(linuxPicRoot(), ym, 'Ori');
   var dest = path2.join(ori, name);
   try { fs2.mkdirSync(ori, { recursive: true }); } catch(e) {}
   try { if (!fs2.existsSync(dest)) fs2.writeFileSync(dest, buf); } catch(e) {}
-  return { elementType: 2, elementId: '', picElement: {
-    fileName: name, fileSize: String(buf.length), original: true, md5HexStr: md5,
-    sourcePath: dest, thumbPath: {}, transferStatus: 0, picSubType: 0, picType: 1000,
-    storeID: 1, fileUuid: '', fileSubId: '', thumbFileSize: 0 } };
+  return { elementType: 2, elementId: '', extBufForUI: {}, picElement: {
+    md5HexStr: md5, picWidth: dims.width, picHeight: dims.height, fileName: name,
+    fileSize: String(buf.length), original: true, picSubType: 0, sourcePath: dest,
+    picType: 1001, fileUuid: '', fileSubId: '', thumbFileSize: 0, summary: '' } };
 }
 
 function atElem(qq){
@@ -506,6 +866,31 @@ function atElem(qq){
 function faceElem(id){
   return { elementType: 6, elementId: '', faceElement: {
     faceIndex: Number(id) || 1, faceText: '', faceType: 1 } };
+}
+
+function replyElem(id){
+  var entry = messageEntry(id) || {};
+  var msgId = String(entry.msgId || id || '0');
+  var msgSeq = String(entry.msgSeq || '0');
+  return { elementType: 7, elementId: '', replyElement: {
+    replayMsgId: msgId,
+    replayMsgSeq: msgSeq,
+    replayMsgRootSeq: '0',
+    replayMsgRootMsgId: '0',
+    replayMsgRootCommentCnt: '0',
+    sourceMsgIdInRecords: msgId,
+    sourceMsgText: '',
+    senderUin: String(entry.senderUin || '0'),
+    senderUid: String(entry.senderUin || '0'),
+    senderUidStr: String(entry.senderUid || ''),
+    replyMsgClientSeq: String(entry.clientSeq || '0'),
+    replyMsgTime: String(entry.msgTime || Math.floor(Date.now() / 1000)),
+    replyMsgRevokeType: 0,
+    sourceMsgTextElems: [],
+    sourceMsgIsIncPic: false,
+    sourceMsgExpired: false,
+    _replyMsgPeer: entry.peer || null
+  } };
 }
 
 // ---- CQ code support -----------------------------------------------------
@@ -551,6 +936,7 @@ function buildElems(msg){
       if (seg.type === 'text') out.push(textElem(segText(seg)));
       else if (seg.type === 'at') out.push(atElem((seg.data && seg.data.qq) || seg.qq || ''));
       else if (seg.type === 'face') out.push(faceElem((seg.data && seg.data.id) || seg.id || 1));
+      else if (seg.type === 'reply') out.push(replyElem((seg.data && (seg.data.id || seg.data.message_id)) || seg.id || ''));
       else if (seg.type === 'image') {
         var f = (seg.data && (seg.data.file || seg.data.path)) || seg.file || '';
         if (f) { try { out.push(imgElem(String(f))); } catch(e) { log('IMG-ELEM-ERR ' + (e && e.message)); } }
@@ -562,14 +948,42 @@ function buildElems(msg){
   return out;
 }
 
-// picture sends go out with the [params, null] second slot QQ itself uses
+// QQ's own renderer uses the object + null signature. msgAttributeInfos must be
+// a real Map inside the renderer; '__WB_EMPTY_MAP__' is revived by rpc().
 function sendElems(chatType, peerUid, elems, guildId){
   var body = {
+    msgId: '0',
     peer: { chatType: Number(chatType), peerUid: String(peerUid), guildId: guildId || '' },
     msgElements: elems,
-    msgAttributeInfos: {}
+    msgAttributeInfos: '__WB_EMPTY_MAP__'
   };
-  return rpc('nodeIKernelMsgService/sendMsg', [body, null], 'ntApi', 30000);
+  return ensureAio(chatType, peerUid, guildId).then(function(){
+    return rpc('nodeIKernelMsgService/sendMsg', [body, null], 'ntApi', 30000);
+  });
+}
+
+// ntApi's sendMsg acknowledgement usually only contains {result:0}. Poll the
+// just-updated conversation so OneBot callers receive the real message_id
+// instead of a timestamp (needed by reaction/recall plugins).
+async function waitSentMessageId(chatType, peerUid, text, srcMsg){
+  var wantsPic = Array.isArray(srcMsg) && srcMsg.some(function(s){ return s && s.type === 'image'; });
+  var peer = { chatType: Number(chatType), peerUid: String(peerUid), guildId: '' };
+  for (var attempt = 0; attempt < 12; attempt++) {
+    if (attempt) await new Promise(function(r){ setTimeout(r, 180); });
+    var q = await rpc('nodeIKernelMsgService/getMsgsIncludeSelf',
+      [{ peer: peer, msgId: '0', cnt: 8, queryOrder: true }], 'ntApi', 3000);
+    var ml = (((q || {}).data || {}).msgList) || [];
+    for (var i = ml.length - 1; i >= 0; i--) {
+      var m = ml[i] || {};
+      if (String(m.senderUin || '') !== String(SELF_UIN)) continue;
+      if (wantsPic) {
+        if (((m.elements || []).some(function(e){ return !!(e && e.picElement); }))) return String(m.msgId || '');
+      } else if (!text || textOf(m) === String(text)) {
+        return String(m.msgId || '');
+      }
+    }
+  }
+  return '';
 }
 
 function flatMessage(msg){
@@ -581,6 +995,7 @@ function flatMessage(msg){
       if (seg.type === 'face') return '[face]';
       if (seg.type === 'image') return '[image]';
       if (seg.type === 'at') return '@' + ((seg.data && seg.data.qq) || '') + ' ';
+      if (seg.type === 'reply') return '';
       return '';
     }).join('');
   }
@@ -592,6 +1007,7 @@ function flatMessage(msg){
       else if (seg.type === 'face') s += '[face]';
       else if (seg.type === 'image') s += '[image]';
       else if (seg.type === 'at') s += '@' + ((seg.data && seg.data.qq) || seg.qq || '') + ' ';
+      else if (seg.type === 'reply') s += '';
       else s += '';
     });
     return s;
@@ -605,7 +1021,7 @@ function flatMessage(msg){
 function needsElems(msg){
   if (Array.isArray(msg)) {
     return msg.some(function(s){
-      return s && (s.type === 'image' || s.type === 'at' || s.type === 'face');
+      return s && (s.type === 'image' || s.type === 'at' || s.type === 'face' || s.type === 'reply');
     });
   }
   return isCQ(msg);
@@ -682,6 +1098,20 @@ function rememberUin(uin, uid){
     try { fs.writeFileSync(UINMAP_FILE, JSON.stringify(uinIndex()), 'utf8'); } catch(e) {}
   }, 2000);
   if (uinSaveTimer.unref) uinSaveTimer.unref();
+}
+function uinOfUid(uid){
+  var id = String(uid || '');
+  if (!id) return 0;
+  var ix = uinIndex();
+  var ks = Object.keys(ix);
+  for (var i = 0; i < ks.length; i++) if (ix[ks[i]] === id) return Number(ks[i]) || 0;
+  var pr = global.__wbProfiles || {};
+  var uids = Object.keys(pr);
+  for (var j = 0; j < uids.length; j++) if (uids[j] === id) {
+    var pf = pr[uids[j]] || {};
+    return Number(pf.uin || (pf.coreInfo && pf.coreInfo.uin) || 0) || 0;
+  }
+  return 0;
 }
 function uidOf(x){
   var v = String(x || '');
@@ -822,9 +1252,10 @@ var server = http.createServer(async function(req, res){
       }
       var hasPic2 = Array.isArray(srcPriv) && srcPriv.some(function(s){ return s && s.type === 'image'; });
       var ok = !!(rr.data && rr.data.result === 0) || (hasPic2 && !!rr.timeout);
+      var savedId = ok ? await waitSentMessageId(1, pu, txt, srcPriv) : '';
       log('SEND-PRIV to=' + pu + ' ok=' + ok + ' rich=' + privRich);
       return sendJson(res, 200, { status: ok ? 'ok' : 'failed', retcode: ok ? 0 : 100,
-        data: { message_id: String(Date.now()), peerUid: pu }, result: (rr || {}).data || rr, timeout: !!(rr && rr.timeout) });
+        data: { message_id: savedId || String(Date.now()), peerUid: pu }, result: (rr || {}).data || rr, timeout: !!(rr && rr.timeout) });
     }
     if (url === '/get_group_member_list') {
       var gid = String(d.group_id || d.group || q(req.url, 'group_id') || '');
@@ -1029,8 +1460,9 @@ var server = http.createServer(async function(req, res){
       }
       // picture sends routinely outlive the reply (upload runs async): timeout still means delivered
       var ok = !!(r.data && r.data.result === 0) || (hasPic && !!r.timeout);
+      var savedId = ok ? await waitSentMessageId(chatType, target, text, srcMsg) : '';
       log('SEND ct=' + chatType + ' to=' + target + ' ok=' + ok + ' rich=' + rich + ' pic=' + hasPic + ' len=' + text.length);
-      return sendJson(res, 200, { status: ok ? 'ok' : 'failed', retcode: ok ? 0 : 100, data: { message_id: String(Date.now()) },
+      return sendJson(res, 200, { status: ok ? 'ok' : 'failed', retcode: ok ? 0 : 100, data: { message_id: savedId || String(Date.now()) },
         result: r.data, timeout: !!r.timeout });
     }
     if (url === '/send') {
@@ -1204,8 +1636,88 @@ async function handleAction(action, p) {
       r = await sendOney(chatType, target, text);
     }
     var ok = !!(r.data && r.data.result === 0) || (hasPic && !!r.timeout);
+    var savedId = ok ? await waitSentMessageId(chatType, target, text, srcMsg) : '';
     log('WS-SEND ct=' + chatType + ' to=' + target + ' ok=' + ok + ' rich=' + rich + ' pic=' + hasPic);
-    return { retcode: ok ? 0 : 100, data: { message_id: ok ? String(Date.now()) : 0, result: r.data } };
+    return { retcode: ok ? 0 : 100, data: { message_id: ok ? (savedId || String(Date.now())) : 0, result: r.data } };
+  }
+  if (action === 'set_msg_emoji_like') {
+    var entry = messageEntry(p.message_id);
+    if (!entry) return { retcode: 1404, data: null, error: 'message not found in local index' };
+    var emojiId = String(p.emoji_id || p.code || '');
+    if (!emojiId) return { retcode: 100, data: null, error: 'emoji_id is required' };
+    var emojiType = Number(emojiId) > 999 ? '2' : '1';
+    var setEmoji = p.set === undefined ? true : !!p.set;
+    var likeResult = null, likeOk = false;
+    try {
+      likeResult = await nativeMsgService().setMsgEmojiLikes(
+        entry.peer, String(entry.msgSeq || '0'), emojiId, emojiType, setEmoji);
+      likeOk = rpcOk(likeResult);
+    } catch(e) { log('REACTION-NATIVE-ERR ' + (e && e.message)); }
+    if (!likeOk) {
+      var likeRpc = await rpc('nodeIKernelMsgService/setMsgEmojiLikes',
+        [entry.peer, String(entry.msgSeq || '0'), emojiId, emojiType, setEmoji],
+        'ntApi', 8000);
+      likeOk = !!(likeRpc && !likeRpc.timeout && !likeRpc.error);
+      likeResult = likeRpc && likeRpc.data;
+    }
+    log('REACTION msg=' + entry.msgId + ' seq=' + entry.msgSeq + ' emoji=' + emojiId + ' set=' + setEmoji + ' ok=' + likeOk);
+    return { retcode: likeOk ? 0 : 100, data: likeResult || null };
+  }
+  if (action === 'get_msg_emoji_likes') {
+    var likeEntry = messageEntry(p.message_id);
+    if (!likeEntry) return { retcode: 1404, data: null, error: 'message not found in local index' };
+    var queryEmoji = String(p.emoji_id || '');
+    var queryType = String(p.emoji_type || (Number(queryEmoji) > 999 ? '2' : '1'));
+    var queryCount = Number(p.count || 20);
+    if (queryEmoji) {
+      try {
+        var q = await nativeMsgService().getMsgEmojiLikesList(
+          likeEntry.peer, String(likeEntry.msgSeq || '0'), queryEmoji, queryType, '', false, queryCount);
+        return { retcode: rpcOk(q) ? 0 : 100, data: [{
+          emoji_id: queryEmoji, emoji_type: queryType,
+          count: Number(q && q.emojiLikesList && q.emojiLikesList.length || 0),
+          users: (q && q.emojiLikesList) || []
+        }] };
+      } catch(e) { log('REACTION-QUERY-ERR ' + (e && e.message)); }
+    }
+    var currentRaw = await fetchById(2, String(likeEntry.peerUid || ''), String(likeEntry.msgId || ''));
+    return { retcode: 0, data: reactionListOf(currentRaw) };
+  }
+  if (action === 'group_poke') {
+    var pokeGroup = String(p.group_id || '');
+    var pokeUser = String(p.user_id || p.target_id || '');
+    if (!pokeGroup || !pokeUser) return { retcode: 100, data: null, error: 'group_id and user_id are required' };
+    var pokePeer = { chatType: 2, peerUid: pokeGroup, guildId: '' };
+    var pokeResult = null, pokeOk = false;
+    try {
+      pokeResult = await nativeMsgService().sendNudge(pokePeer, pokeUser, pokeGroup);
+      pokeOk = rpcOk(pokeResult) || String(pokeResult && pokeResult.errMsg || '').toLowerCase() === 'success';
+    } catch(e) { log('POKE-NATIVE-ERR ' + (e && e.message)); }
+    if (!pokeOk) {
+      await ensureAio(2, pokeGroup, '');
+      var pokeRpc = await rpc('nodeIKernelMsgService/sendNudge',
+        [pokePeer, pokeUser, pokeGroup], 'ntApi', 8000);
+      pokeOk = !!(pokeRpc && !pokeRpc.timeout && !pokeRpc.error);
+      pokeResult = pokeRpc && pokeRpc.data;
+    }
+    log('POKE group=' + pokeGroup + ' user=' + pokeUser + ' ok=' + pokeOk);
+    return { retcode: pokeOk ? 0 : 100, data: pokeResult || null };
+  }
+  if (action === 'delete_msg') {
+    var delEntry = messageEntry(p.message_id);
+    if (!delEntry) return { retcode: 1404, data: null, error: 'message not found in local index' };
+    var delResult = null, delOk = false;
+    try {
+      delResult = await nativeMsgService().recallMsg(delEntry.peer, [String(delEntry.msgId)]);
+      delOk = rpcOk(delResult);
+    } catch(e) { log('RECALL-NATIVE-ERR ' + (e && e.message)); }
+    if (!delOk) {
+      var delRpc = await rpc('nodeIKernelMsgService/recallMsg',
+        [delEntry.peer, [delEntry.msgId]], 'ntApi', 8000);
+      delOk = !!(delRpc && !delRpc.timeout && !delRpc.error);
+      delResult = delRpc && delRpc.data;
+    }
+    return { retcode: delOk ? 0 : 100, data: delResult || null };
   }
   if (action === 'get_login_info') { if (!SELF_NAME) await ensureSelfName(); return { retcode: 0, data: { user_id: SELF_UIN, nickname: SELF_NAME } }; }
   if (action === 'get_status') { return { retcode: 0, data: { online: !!chatWin(), good: !!chatWin() } }; }
@@ -1215,13 +1727,19 @@ async function handleAction(action, p) {
     var g2 = String(p.group_id || p.user_id || p.peer || '');
     var ct2 = (action === 'get_friend_msg_history' || p.message_type === 'private') ? 1 : 2;
     var want = Math.max(1, Math.min(Number(p.count || p.cnt || 20), 40));
-    var ms = await fetchRecent(ct2, g2, want);
-    return { retcode: 0, data: ms.map(function(m){ return toOneBot(m); }) };
+    var ms = await fetchRecent(ct2, g2, Math.min(40, want + 12));
+    var visible = ms.filter(function(m){ return !isGrayOnlyMessage(m); }).slice(-want);
+    return { retcode: 0, data: visible.map(function(m){ return toOneBot(m); }) };
   }
   if (action === 'get_msg') {
     var mid = String(p.message_id || p.msg_id || '');
     var g5 = String(p.group_id || p.user_id || '');
     var ct5 = p.group_id ? 2 : 1;
+    var cached = messageEntry(mid);
+    if (cached) {
+      g5 = String(cached.peerUid || g5);
+      ct5 = Number(cached.chatType || ct5);
+    }
     var one = await fetchById(ct5, g5, mid);
     if (!one) return { retcode: 1404, data: null, wording: 'message not found' };
     return { retcode: 0, data: toOneBot(one) };

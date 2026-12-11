@@ -1,0 +1,8 @@
+{
+  "port": 3902,
+  "qq_exe": "/path/to/QQ/qq",
+  "qq_cwd": "/path/to/QQ",
+  "self_uin": 123456789,
+  "data_dir": "/home/your-user/.config/QQ",
+  "ws_token": "replace-with-a-random-token"
+}

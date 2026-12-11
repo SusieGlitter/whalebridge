@@ -52,11 +52,12 @@ WhaleBridge：你的程序 --（注入到 QQ.exe 里）--> QQ 自己发
 
 | | |
 |---|---|
-| 实测通过 | QQ **9.9.37-54395**，Windows 11 x64（build 26200） |
+| 实测通过 | QQ **9.9.37-54395**，Windows 11 x64；LinuxQQ **3.2.30-50828**，Linux x64 |
 | 其它 9.9.x | 靠标记锚点**预期**可用，**未实测** |
 | Windows 10 x64 1809+ | 应该可以（Node 24 基线），**未实测** |
 | Win 7/8.1、32 位、Server Core | **不支持** |
-| Linux / macOS | **不支持** |
+| Linux x64 | 通过 ELF loader-slot 移植支持，见 [docs/linux.md](docs/linux.md) |
+| macOS | **不支持** |
 
 能力：文本 ✅ · 图片 ✅（有 MD5 缓存前提）· @ ✅ · 表情 ✅ ·
 合并转发 ⚠️（消息段能解析，取内容不行 — 见「限制」）· 群/成员列表 ✅ · 历史消息 ✅ ·
@@ -64,6 +65,8 @@ WhaleBridge：你的程序 --（注入到 QQ.exe 里）--> QQ 自己发
 
 `message` 支持三种写法：纯字符串、CQ 码字符串、OneBot v11 消息段数组
 —— 见 [docs/engine-api.md](docs/engine-api.md)。
+
+Linux 安装与注入流程见 [docs/linux.md](docs/linux.md)。
 
 ## 安装
 
@@ -183,8 +186,8 @@ function Module._load(request, parent, isMain)
 - 一次 QQ 更新就可能让它失效。要么锁版本，要么接受这份维护成本。
 
 **平台。**
-- 只有 Windows x64。Win11 实测；Win10 1809+ 预期可用（Node 24 的底线）。
-- Win7/8.1、32 位、Server Core、Linux、macOS：**不支持**。ARM64：没测。
+- Windows x64 是原始目标；Linux x64 通过独立的 ELF loader-slot 移植支持。
+- Win7/8.1、32 位、Server Core、macOS：**不支持**。ARM64：没测。
 
 **启动与生命周期。**
 - QQ 必须**挂起 → 注入 → 恢复**。手动双击起 QQ，起来的是个没有引擎的正常客户端，`/health` 永远不通。
@@ -196,7 +199,7 @@ function Module._load(request, parent, isMain)
 - **发图要求文件已经在 QQ 自己的缓存里**，且按真实 MD5 命名：
   `<数据目录>\nt_qq\nt_data\Pic\<年-月>\Ori\<MD5大写>.<扩展名>`。内核会重算哈希，名字不对就 `fileErrCode 2006003`。不能直接甩一个任意本地路径。
 - 发图**经常根本收不到 RPC 回包**（上传是异步的）。引擎把超时当成功处理，所以你可能拿不到 `message_id`。
-- **没实现**：文件、语音、视频，以及大部分非消息类动作（`set_group_*`、群管理、好友请求、表态）。这是 OneBot v11 的一个有用子集，不是完整实现。
+- **没实现**：文件、语音、视频，以及大部分非消息类动作（`set_group_*`、群管理、好友请求）。Linux 移植已实现消息表态、戳一戳、撤回和真实的引用回复元素。
 - 合并转发：`forward` **消息段**能解析出来，带 `{id, summary}`；但用 `get_forward_msg` 取内层消息**取不到**。
   它要走 `nodeIKernelMsgService/getMultiMsg`，C++ 签名里带一个回调对象，JS 递不进去；回包通道
   `NodeIQQNTWrapperSession::onSendSSOReply` 又挂在拿不到的 session 对象上。发送同样做不到：`buildMultiForwardMsg`

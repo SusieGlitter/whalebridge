@@ -55,11 +55,12 @@ because it runs in a host process whose module loader we must not disturb.
 
 | | |
 |---|---|
-| Verified on | QQ **9.9.37-54395**, Windows 11 x64 (build 26200) |
+| Verified on | QQ **9.9.37-54395**, Windows 11 x64; LinuxQQ **3.2.30-50828**, Linux x64 |
 | Other 9.9.x builds | *expected* to work via the marker anchor — **untested** |
 | Windows 10 x64 1809+ | should work (Node 24 baseline) — **untested** |
 | Win 7/8.1, 32-bit, Server Core | **not supported** |
-| Linux / macOS | **not supported** |
+| Linux x64 | supported by the ELF loader-slot port; see [docs/linux.md](docs/linux.md) |
+| macOS | **not supported** |
 
 Capability: text ✅ · image ✅ (with an MD5-cache prerequisite) · @ ✅ · face ✅ ·
 merged chat records ⚠️ (segment is parsed; fetching contents does not work — see Limitations) · group/member lists ✅ · history ✅ ·
@@ -67,6 +68,8 @@ media proxy ✅ · file/voice send ❌.
 
 `message` accepts a plain string, a CQ-code string, or a OneBot v11 segment array —
 see [docs/engine-api.md](docs/engine-api.md).
+
+For Linux installation, use the ELF patch flow in [docs/linux.md](docs/linux.md).
 
 ## Install
 
@@ -196,8 +199,8 @@ Read this before you plan around it.
 - A QQ update can break this overnight. Pin the version, or accept the maintenance.
 
 **Platform.**
-- Windows x64 only. Windows 11 verified; Windows 10 1809+ expected (Node 24 baseline).
-- Win 7/8.1, 32-bit, Server Core, Linux, macOS: **not supported**. ARM64: untested.
+- Windows x64 is the original target; Linux x64 is supported by the separate ELF loader-slot port.
+- Win 7/8.1, 32-bit, Server Core, macOS: **not supported**. ARM64: untested.
 
 **Startup and lifecycle.**
 - QQ must be started **suspended -> injected -> resumed**. Launch it by hand and you get a normal client with no engine, and `/health` will never answer.
@@ -209,7 +212,7 @@ Read this before you plan around it.
 - **Images require the file to already be in QQ's own cache**, named by its real MD5:
   `<data dir>\nt_qq\nt_data\Pic\<yyyy-mm>\Ori\<MD5-UPPER>.<ext>`. The kernel recomputes the hash; a misnamed file fails with `fileErrCode 2006003`. You cannot hand it an arbitrary local path.
 - Image sends often produce **no RPC reply** at all (upload is asynchronous). The engine treats a timeout as success, so you may not receive a `message_id`.
-- **Not implemented:** file, voice/record, video, and most non-message actions (`set_group_*`, group admin, friend requests, reactions). This is a useful subset of OneBot v11, not the whole spec.
+- **Not implemented:** file, voice/record, video, and most non-message actions (`set_group_*`, group admin, friend requests). Reactions, pokes, recalls, and real reply elements are implemented by the Linux port.
 - Merged chat records: the `forward` **message segment** is parsed and carries `{id, summary}`. Fetching the inner messages
   through `get_forward_msg` **does not work**: it needs `nodeIKernelMsgService/getMultiMsg`, whose C++ signature takes a
   callback object that cannot be passed from JS, and the reply channel (`NodeIQQNTWrapperSession::onSendSSOReply`) lives on
