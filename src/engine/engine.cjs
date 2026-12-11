@@ -69,6 +69,61 @@ function autoDataDir(){
 }
 let SELF_NAME = '';
 function log(s){ try{ fs.appendFileSync(LOG, new Date().toISOString().slice(11,23) + ' ' + String(s) + '\n'); }catch(e){} }
+// LinuxQQ emits the QR through the same IPC tap used for messages. Keep the
+// latest copy in memory so the local console can render it without taking a
+// screenshot of Xvfb. This state never leaves the loopback-only engine.
+const LOGIN_STATE = global.__wbLoginState || (global.__wbLoginState = {
+  qrBase64: '', qrUrl: '', qrAt: 0, expireSeconds: 120, status: 'unknown', updatedAt: 0
+});
+function recordLoginEvent(cmd, payload){
+  var now = Date.now();
+  if (cmd.indexOf('onQRCodeGetPicture') >= 0) {
+    var info = (payload && (payload.qrcodeInfo || payload)) || {};
+    var png = String(info.pngBase64QrcodeData || info.pngData || info.qrcode || '');
+    png = png.replace(/^data:image\/png;base64,/i, '');
+    if (png) {
+      LOGIN_STATE.qrBase64 = png;
+      LOGIN_STATE.qrUrl = String(info.qrcodeUrl || info.url || '');
+      LOGIN_STATE.qrAt = now;
+      LOGIN_STATE.expireSeconds = Math.max(30, Number(info.expireTime || 120) || 120);
+      LOGIN_STATE.status = 'waiting';
+      LOGIN_STATE.updatedAt = now;
+      log('LOGIN QR captured expire=' + LOGIN_STATE.expireSeconds + 's');
+    }
+    return;
+  }
+  if (cmd.indexOf('onLoginConnected') >= 0 || cmd.indexOf('onLoginSuccess') >= 0) {
+    LOGIN_STATE.status = 'connected';
+    LOGIN_STATE.qrBase64 = '';
+    LOGIN_STATE.qrUrl = '';
+    LOGIN_STATE.updatedAt = now;
+    return;
+  }
+  if (cmd.indexOf('onKickedOffLine') >= 0 || cmd.indexOf('onLoginDisconnected') >= 0) {
+    LOGIN_STATE.status = 'disconnected';
+    LOGIN_STATE.updatedAt = now;
+  }
+}
+function loginPayload(){
+  var online = !!chatWin();
+  var ageSeconds = LOGIN_STATE.qrAt ? Math.max(0, (Date.now() - LOGIN_STATE.qrAt) / 1000) : null;
+  var active = !!LOGIN_STATE.qrBase64 && ageSeconds !== null && ageSeconds <= LOGIN_STATE.expireSeconds;
+  var state = online ? 'logged_in' : active ? 'waiting' : (LOGIN_STATE.qrBase64 ? 'expired' : 'no_qr');
+  var version = '';
+  if (active) {
+    try { version = nodeCrypto.createHash('sha1').update(LOGIN_STATE.qrBase64).digest('hex').slice(0, 12); }
+    catch(e) { version = String(LOGIN_STATE.qrAt); }
+  }
+  return {
+    ok: true, source: 'whalebridge', state: state, online: online,
+    has_qr: active, expired: !!LOGIN_STATE.qrBase64 && !active,
+    age: ageSeconds === null ? null : Math.round(ageSeconds * 10) / 10,
+    expire_seconds: LOGIN_STATE.expireSeconds, version: version,
+    qr_base64: active ? LOGIN_STATE.qrBase64 : '',
+    qr_url: active ? LOGIN_STATE.qrUrl : '',
+    status: LOGIN_STATE.status, updated_at: LOGIN_STATE.updatedAt
+  };
+}
 // groupOwnerId is sometimes {uin,uid}; never stringify an object into "[object Object]"
 function ownerIdOf(g){
   var v = g && g.groupOwnerId;
@@ -219,6 +274,7 @@ function onMain(env, data){
   if (en.indexOf('emit') < 0) return;
   var payload = (data && data.payload) || data || {};
   var cmd = String((data && data.cmdName) || env.cmdName || '');
+  recordLoginEvent(cmd, payload);
   if (cmd.indexOf('onProfileSimpleChanged') >= 0 && payload.profiles) {
     try {
       var pr = global.__wbProfiles || (global.__wbProfiles = {});
@@ -1225,6 +1281,10 @@ var server = http.createServer(async function(req, res){
     var w = chatWin();
     if (w) patch(w.webContents);
 
+    if (url === '/login-qr' || url === '/login-status') {
+      return sendJson(res, 200, loginPayload());
+    }
+
     if (url === '/debug-profiles') {      var pr2 = global.__wbProfiles || {};
       var ks = Object.keys(pr2).slice(0, 3);
       var sample = {};
@@ -1388,7 +1448,8 @@ var server = http.createServer(async function(req, res){
     if (url === '/health' || url === '/get_status') {
       if (!SELF_NAME && !global.__wbSelfWarm) { global.__wbSelfWarm = 1; ensureSelfName(); }
       return sendJson(res, 200, { ok: true, service: 'wb-engine', pid: process.pid, online: !!w,
-        win: !!w, events: events.length, groups: groups.length, self: { user_id: SELF_UIN, nickname: SELF_NAME } });
+        win: !!w, events: events.length, groups: groups.length, login: loginPayload(),
+        self: { user_id: SELF_UIN, nickname: SELF_NAME } });
     }
     if (url === '/get_login_info') {
       if (!SELF_NAME) await ensureSelfName();
