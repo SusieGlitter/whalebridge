@@ -62,7 +62,8 @@ because it runs in a host process whose module loader we must not disturb.
 | Linux x64 | supported by the ELF loader-slot port; see [docs/linux.md](docs/linux.md) |
 | macOS | **not supported** |
 
-Capability: text ✅ · image ✅ (with an MD5-cache prerequisite) · @ ✅ · face ✅ ·
+Capability: text ✅ · image ✅ (with an MD5-cache prerequisite) · reply ✅ · @ ✅ · face ✅ ·
+reaction / poke / recall ✅ (Linux verified) ·
 merged chat records ⚠️ (segment is parsed; fetching contents does not work — see Limitations) · group/member lists ✅ · history ✅ ·
 media proxy ✅ · file/voice send ❌.
 
