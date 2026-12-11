@@ -76,10 +76,21 @@ const LOGIN_STATE = global.__wbLoginState || (global.__wbLoginState = {
   qrBase64: '', qrUrl: '', qrAt: 0, expireSeconds: 120, status: 'unknown', updatedAt: 0
 });
 const SECURITY_STATE = global.__wbSecurityState || (global.__wbSecurityState = {
-  userSecQuality: null, kicked: null, updatedAt: 0
+  userSecQuality: null, kicked: null, connection: null, updatedAt: 0
 });
 function recordLoginEvent(cmd, payload){
   var now = Date.now();
+  if (cmd.indexOf('onStatusDataChange') >= 0) {
+    var status = (payload && typeof payload === 'object') ? payload : {};
+    SECURITY_STATE.connection = {
+      status: String(status.status === undefined ? '' : status.status),
+      suspend: status.suspend === true,
+      locked: status.locked === true,
+      disconnect: status.disconnect === true,
+      at: now
+    };
+    SECURITY_STATE.updatedAt = now;
+  }
   if (cmd.indexOf('onQRCodeGetPicture') >= 0) {
     var info = (payload && (payload.qrcodeInfo || payload)) || {};
     var png = String(info.pngBase64QrcodeData || info.pngData || info.qrcode || '');
@@ -100,6 +111,9 @@ function recordLoginEvent(cmd, payload){
     LOGIN_STATE.qrBase64 = '';
     LOGIN_STATE.qrUrl = '';
     LOGIN_STATE.updatedAt = now;
+    SECURITY_STATE.connection = {status: 'connected', suspend: false,
+      locked: false, disconnect: false, at: now};
+    SECURITY_STATE.updatedAt = now;
     return;
   }
   if (cmd.indexOf('onKickedOffLine') >= 0 || cmd.indexOf('onLoginDisconnected') >= 0) {
@@ -342,6 +356,9 @@ function onMain(env, data){
     }
     if (/Member/i.test(cmd)) {
       log('MEMBER ' + cmd + ' ' + JSON.stringify(payload).slice(0, 1500));
+    }
+    if (/onStatusDataChange|onKickedOffLine|onLoginDisconnected|onLoginConnected|onLoginSuccess|onUserSecQualityChanged/i.test(cmd)) {
+      log('SECURITY ' + cmd + ' ' + JSON.stringify(payload).slice(0, 2500));
     }
     if (/RichMedia|Upload|Pic/i.test(cmd)) {
       log('RICHDETAIL ' + cmd + ' ' + JSON.stringify(payload).slice(0, 3000));
